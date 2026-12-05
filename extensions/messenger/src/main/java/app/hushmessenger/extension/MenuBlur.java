@@ -72,12 +72,22 @@ public final class MenuBlur {
             boolean dims = (attributes.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && attributes.dimAmount > 0f;
             boolean isMessageMenu = holdsMessageMenu(window.peekDecorView());
             if (!dims && !isMessageMenu) return;
-            if (!Settings.enabled(KEY)) return;
-            if (isMessageMenu) {
-                // Keep the chat sharp behind reaction menus; apply only a very light dim.
-                if (dims) window.setDimAmount(Math.min(attributes.dimAmount, InChatMenu.LIGHT_DIM));
+            if (isMessageMenu && Settings.running()) {
+                // Soft blur + light dim for dialog-based reaction menus, independent of "Blur behind menus".
+                int softRadius = Math.round(InChatMenu.SOFT_BLUR_DP * window.getContext().getResources().getDisplayMetrics().density);
+                if (available.test(window)) {
+                    WindowManager.LayoutParams changed = new WindowManager.LayoutParams();
+                    changed.copyFrom(attributes);
+                    changed.flags |= WindowManager.LayoutParams.FLAG_BLUR_BEHIND;
+                    changed.setBlurBehindRadius(softRadius);
+                    if (dims) changed.dimAmount = Math.min(attributes.dimAmount, InChatMenu.LIGHT_DIM);
+                    window.setAttributes(changed);
+                } else {
+                    blurScreen(dialog, window, attributes, dims);
+                }
                 return;
             }
+            if (!Settings.enabled(KEY)) return;
             if (available.test(window)) blur(window, attributes, dims);
             else blurScreen(dialog, window, attributes, dims);
         } catch (Throwable error) {

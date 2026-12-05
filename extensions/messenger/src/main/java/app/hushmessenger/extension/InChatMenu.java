@@ -30,11 +30,12 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
     static final long WAIT_MS = 1500;
     /** How many frames in a row the emoji row's place has to stay put before it counts as laid out. */
     static final int STILL_FRAMES = 2;
-    /** Very light dim behind the held message (no blur so the chat stays readable). */
-    static final float LIGHT_DIM = 0.14f;
+    /** Soft background blur (in dp) and light dim so the highlighted message stands out clearly. */
+    static final int SOFT_BLUR_DP = 9;
+    static final float LIGHT_DIM = 0.16f;
     static final int SHADE = Color.argb(Math.round(LIGHT_DIM * 255), 0, 0, 0);
     /** Smooth slight enlargement for the held message while reacting. */
-    static final float HOLD_SCALE = 1.045f;
+    static final float HOLD_SCALE = 1.05f;
     static final long FADE_MS = 200L;
 
     private final View menu;
@@ -83,10 +84,11 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
     static void shown(View menu) {
         try {
             if (menu == null || !(menu.getParent() instanceof FrameLayout)) return;
-            boolean blur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Settings.enabled(MenuBlur.KEY);
+            // Always highlight the held message on Android 12+, even if "Blur behind menus" is off.
+            boolean highlight = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Settings.running();
             boolean card = FloatingMenu.wanted();
-            if (!blur && !card) return;
-            InChatMenu watch = new InChatMenu(menu, (FrameLayout) menu.getParent(), blur, card);
+            if (!highlight && !card) return;
+            InChatMenu watch = new InChatMenu(menu, (FrameLayout) menu.getParent(), highlight, card);
             watch.observer = menu.getViewTreeObserver();
             watch.observer.addOnPreDrawListener(watch);
             menu.addOnAttachStateChangeListener(watch);
@@ -149,15 +151,77 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
         up.add(menu);
         float density = chat.getResources().getDisplayMetrics().density;
         if (blur) {
-            View message = FloatingMenu.pressed(chat, menu, seen, density);
-            // No background blur so the chat stays readable; Lift draws a very light dim and smoothly enlarges the held message.
-            lift = new Lift(chat.getContext(), message);
+            View bubble = FloatingMenu.pressed(chat, menu, seen, density);
+            View message = messageRow(bubble, chat);
+            float radius = Math.round(SOFT_BLUR_DP * density);
+            for (int i = 0; i < chat.getChildCount(); i++) {
+                View child = chat.getChildAt(i);
+                if (child == menu) continue;
+                MenuBlur.screenEffect.accept(child, radius);
+                blurred.add(child);
+            }
+            lift = new Lift(chat.getContext(), message, bubble);
             chat.addView(lift, chat.indexOfChild(menu),
                 new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
-        if (!card) return;
-        // With a lift the message can move up with the emoji row to make room for the card under it.
-        floating = FloatingMenu.dress(menu, chat, lift == null ? null : lift::raise, this::raisedBy);
+        if (card) {
+            // With a lift the message can move up with the emoji row to make room for the card under it.
+            floating = FloatingMenu.dress(menu, chat, lift == null ? null : lift::raise, this::raisedBy);
+        } else if (lift != null && lift.message != null && row != null) {
+            int rise = centerRise(chat, lift.message, row, FloatingMenu.actionBar(menu), density);
+            if (rise != 0) {
+                lift.raise(rise);
+                raisedBy(rise);
+                row.setTranslationY(-rise);
+            }
+        }
+    }
+
+    /**
+     * Walks up from [bubble] to its full message-list row so the sender's far-left profile picture
+     * is included in the sharp highlighted copy when present.
+     */
+    private static View messageRow(View bubble, FrameLayout chat) {
+        if (bubble == null) return null;
+        int minRowWidth = Math.round(chat.getWidth() * 0.85f);
+        int maxRowHeight = Math.round(chat.getHeight() * 0.75f);
+        View best = bubble;
+        View cur = bubble;
+        for (int depth = 0; depth < 8 && cur.getParent() instanceof View; depth++) {
+            View parent = (View) cur.getParent();
+            if (parent == chat || parent.getHeight() > maxRowHeight) break;
+            if (parent.getWidth() >= minRowWidth && parent.getHeight() >= bubble.getHeight()) {
+                best = parent;
+            }
+            cur = parent;
+        }
+        return best;
+    }
+
+    /** Computes a clamped vertical shift (positive = up) to center the held message between header and actions. */
+    private static int centerRise(FrameLayout chat, View message, View emojiRow, View actions, float density) {
+        int[] chatAt = new int[2];
+        int[] msgAt = new int[2];
+        int[] emojiAt = new int[2];
+        chat.getLocationInWindow(chatAt);
+        message.getLocationInWindow(msgAt);
+        emojiRow.getLocationInWindow(emojiAt);
+        int topBound = chatAt[1] + Math.round(80f * density);
+        int bottomBound = actions != null ? actions.getTop() + chatAt[1] - Math.round(12f * density)
+                : chatAt[1] + chat.getHeight() - Math.round(96f * density);
+        if (actions != null) {
+            int[] actAt = new int[2];
+            actions.getLocationInWindow(actAt);
+            bottomBound = actAt[1] - Math.round(12f * density);
+        }
+        int targetCenter = (topBound + bottomBound) / 2;
+        int msgCenter = msgAt[1] + message.getHeight() / 2;
+        int desiredRise = msgCenter - targetCenter;
+        int maxUp = Math.max(0, emojiAt[1] - topBound);
+        int maxDown = Math.max(0, bottomBound - (msgAt[1] + message.getHeight()));
+        if (desiredRise > maxUp) desiredRise = maxUp;
+        if (desiredRise < -maxDown) desiredRise = -maxDown;
+        return desiredRise;
     }
 
     /** Messenger's own animation of the row can put it back; it goes straight back up before that frame shows. */
@@ -218,16 +282,19 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
      */
     static final class Lift extends View {
         final View message;
+        final View bubble;
         /** How far above the real message its copy is drawn, in pixels. */
         int rise;
         private final int[] at = new int[2];
+        private final int[] bubbleAt = new int[2];
         private final int[] origin = new int[2];
         private final Rect showing = new Rect();
         private final long startedAt = SystemClock.uptimeMillis();
 
-        Lift(Context context, View message) {
+        Lift(Context context, View message, View bubble) {
             super(context);
             this.message = message;
+            this.bubble = bubble;
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
@@ -253,11 +320,16 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
             message.getLocationInWindow(at);
             getLocationInWindow(origin);
             float dx = at[0] - origin[0];
-            float dy = at[1] - origin[1] - rise;
+            float dy = at[1] - origin[1] - rise * eased;
             float scale = 1f + (HOLD_SCALE - 1f) * eased;
             // Anchor left-aligned (received) messages at x=0 so scaling up expands rightward
             // and keeps the sender's profile picture on the far left fully visible.
-            float pivotX = dx < getWidth() * 0.5f ? 0f : message.getWidth();
+            float bubbleCenterX = dx + message.getWidth() * 0.5f;
+            if (bubble != null && bubble.isAttachedToWindow()) {
+                bubble.getLocationInWindow(bubbleAt);
+                bubbleCenterX = (bubbleAt[0] - origin[0]) + bubble.getWidth() * 0.5f;
+            }
+            float pivotX = bubbleCenterX < getWidth() * 0.5f ? 0f : message.getWidth();
             float pivotY = message.getHeight() * 0.5f;
             int saved = canvas.save();
             canvas.translate(dx, dy);
