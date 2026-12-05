@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,9 +18,11 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: '21'
 
       - name: Build Android .mpp bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x gradlew
           ./gradlew :patches:buildAndroid --dependency-verification=off --no-daemon
@@ -26,3 +32,4 @@ jobs:
         with:
           name: hushmessenger-custom-patches
           path: patches/build/libs/patches-*.mpp
+          if-no-files-found: error
