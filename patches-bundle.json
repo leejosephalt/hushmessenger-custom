@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-05T09:32:00",
-  "description": "HushMessenger Custom v0.32.2-custom (Messenger 588.1.0.66.98).\n\n### What's New\n- **Reaction long-press highlight**:\n  - Always active on Android 12+ (works even if \"Blur behind menus\" is turned off).\n  - Soft background blur (`9dp`) + light dim (`0.16`) behind the held message.\n  - Smoothly centers the held message vertically with a `1.05×` ease-out lift while keeping the reaction emojis above and actions below.\n  - Captures the full message row (with `pivotX = 0` for received messages) so the sender's profile picture on the far left stays sharp and visible.",
-  "download_url": "https://github.com/leejosephalt/hushmessenger-custom/releases/download/v0.32.2-custom/patches-0.32.2.mpp",
+  "created_at": "2026-12-07T05:58:00",
+  "description": "HushMessenger Custom v0.32.3-custom (Messenger 588.1.0.66.98).\n\n### What's New\n- **Fixed reaction long-press highlight disappearing ("just a blur")**:\n  - Added a direct `RecyclerView` row finder (`findMessageRow`) so Messenger 588's Litho rows + far-left profile pictures are reliably matched above, under, or across the emoji bar.\n  - Never blurs the background if no message row was matched (eliminates "just a blur" screens).\n  - Never lets `messageRow()` walk up onto the `chat` blur target itself.\n  - Safely clamps vertical centering (`centerRise`) so neither the emoji row nor the highlighted message ever slides off-screen, and glides the emoji row in lockstep with `Lift`'s ease-out curve.",
+  "download_url": "https://github.com/leejosephalt/hushmessenger-custom/releases/download/v0.32.3-custom/patches-0.32.3.mpp",
   "signature_download_url": "",
-  "version": "0.32.2"
+  "version": "0.32.3"
 }
