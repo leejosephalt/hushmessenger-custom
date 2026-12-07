@@ -10,6 +10,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -151,18 +152,21 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
         up.add(menu);
         float density = chat.getResources().getDisplayMetrics().density;
         if (blur) {
-            View bubble = FloatingMenu.pressed(chat, menu, seen, density);
-            View message = messageRow(bubble, chat);
-            float radius = Math.round(SOFT_BLUR_DP * density);
-            for (int i = 0; i < chat.getChildCount(); i++) {
-                View child = chat.getChildAt(i);
-                if (child == menu) continue;
-                MenuBlur.screenEffect.accept(child, radius);
-                blurred.add(child);
+            View[] found = findMessageRow(chat, menu, seen, density);
+            View message = found[0];
+            View bubble = found[1];
+            if (message != null) {
+                float radius = Math.round(SOFT_BLUR_DP * density);
+                for (int i = 0; i < chat.getChildCount(); i++) {
+                    View child = chat.getChildAt(i);
+                    if (child == menu) continue;
+                    MenuBlur.screenEffect.accept(child, radius);
+                    blurred.add(child);
+                }
+                lift = new Lift(chat.getContext(), message, bubble, card ? null : row);
+                chat.addView(lift, chat.indexOfChild(menu),
+                    new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             }
-            lift = new Lift(chat.getContext(), message, bubble);
-            chat.addView(lift, chat.indexOfChild(menu),
-                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         if (card) {
             // With a lift the message can move up with the emoji row to make room for the card under it.
@@ -172,24 +176,135 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
             if (rise != 0) {
                 lift.raise(rise);
                 raisedBy(rise);
-                row.setTranslationY(-rise);
             }
         }
     }
 
     /**
-     * Walks up from [bubble] to its full message-list row so the sender's far-left profile picture
-     * is included in the sharp highlighted copy when present.
+     * Finds the pressed message's full row (and its inner bubble view for left/right alignment).
+     * Prefers the RecyclerView's direct child row so the sender's far-left pfp is included.
      */
-    private static View messageRow(View bubble, FrameLayout chat) {
+    private static View[] findMessageRow(FrameLayout chat, View menu, Rect panel, float density) {
+        ViewGroup list = findRecyclerView(chat, menu);
+        if (list != null) {
+            int reachDown = Math.round(110f * density);
+            int reachUp = Math.round(24f * density);
+            int reachAbove = Math.round(96f * density);
+            View primary = null;
+            int primaryDist = Integer.MAX_VALUE;
+            View overlap = null;
+            int overlapArea = 0;
+            View above = null;
+            int aboveDist = Integer.MAX_VALUE;
+
+            for (int i = 0; i < list.getChildCount(); i++) {
+                View child = list.getChildAt(i);
+                if (child.getVisibility() != View.VISIBLE) continue;
+                Rect box = FloatingMenu.bounds.apply(child);
+                if (box.width() <= 0 || box.height() <= 0) continue;
+
+                if (box.top >= panel.bottom - reachUp && box.top <= panel.bottom + reachDown) {
+                    int dist = Math.abs(box.top - panel.bottom);
+                    if (dist < primaryDist) {
+                        primaryDist = dist;
+                        primary = child;
+                    }
+                } else if (box.top < panel.bottom && box.bottom > panel.bottom) {
+                    int area = box.width() * box.height();
+                    if (area > overlapArea) {
+                        overlapArea = area;
+                        overlap = child;
+                    }
+                } else if (box.bottom <= panel.top + reachUp && box.bottom >= panel.top - reachAbove) {
+                    int dist = Math.abs(panel.top - box.bottom);
+                    if (dist < aboveDist) {
+                        aboveDist = dist;
+                        above = child;
+                    }
+                }
+            }
+
+            View matchedRow = primary != null ? primary : (overlap != null ? overlap : above);
+            if (matchedRow != null) {
+                View bubble = findBubbleInRow(matchedRow, panel);
+                return new View[] { matchedRow, bubble != null ? bubble : matchedRow };
+            }
+        }
+
+        View bubble = FloatingMenu.pressed(chat, menu, panel, density);
+        View rowView = messageRow(bubble, chat, density);
+        return new View[] { rowView, bubble };
+    }
+
+    private static ViewGroup findRecyclerView(FrameLayout chat, View menu) {
+        int minW = Math.round(chat.getWidth() * 0.8f);
+        int minH = Math.round(chat.getHeight() * 0.4f);
+        ArrayDeque<View> queue = new ArrayDeque<>();
+        for (int i = 0; i < chat.getChildCount(); i++) {
+            View c = chat.getChildAt(i);
+            if (c != menu) queue.add(c);
+        }
+        int visited = 0;
+        while (!queue.isEmpty() && visited < FloatingMenu.CHAT_SEARCH_LIMIT) {
+            View v = queue.poll();
+            visited++;
+            if (v.getVisibility() != View.VISIBLE) continue;
+            if (v instanceof ViewGroup && v.getWidth() >= minW && v.getHeight() >= minH
+                    && v.getClass().getName().contains("RecyclerView")) {
+                return (ViewGroup) v;
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) queue.add(g.getChildAt(i));
+            }
+        }
+        return null;
+    }
+
+    private static View findBubbleInRow(View rowView, Rect panel) {
+        if (!(rowView instanceof ViewGroup)) return rowView;
+        View best = null;
+        int bestDist = Integer.MAX_VALUE;
+        ArrayDeque<View> queue = new ArrayDeque<>();
+        queue.add(rowView);
+        int visited = 0;
+        while (!queue.isEmpty() && visited < 64) {
+            View v = queue.poll();
+            visited++;
+            if (v != rowView && (v.isClickable() || v.isLongClickable()) && v.getVisibility() == View.VISIBLE) {
+                Rect b = FloatingMenu.bounds.apply(v);
+                if (b.width() > 0 && b.height() > 0 && b.width() < rowView.getWidth()) {
+                    int dist = Math.abs(b.centerX() - panel.centerX()) + Math.abs(b.top - panel.bottom);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = v;
+                    }
+                }
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) queue.add(g.getChildAt(i));
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Walks up from [bubble] to its full message-list row while never picking a direct child
+     * of [chat] (which receives the blur RenderEffect) or a scrollable list container.
+     */
+    private static View messageRow(View bubble, FrameLayout chat, float density) {
         if (bubble == null) return null;
         int minRowWidth = Math.round(chat.getWidth() * 0.85f);
-        int maxRowHeight = Math.round(chat.getHeight() * 0.75f);
+        int maxRowHeight = Math.min(Math.round(chat.getHeight() * 0.75f),
+                bubble.getHeight() * 2 + Math.round(64f * density));
         View best = bubble;
         View cur = bubble;
         for (int depth = 0; depth < 8 && cur.getParent() instanceof View; depth++) {
             View parent = (View) cur.getParent();
-            if (parent == chat || parent.getHeight() > maxRowHeight) break;
+            if (parent == chat || parent.getParent() == chat) break;
+            String cls = parent.getClass().getName();
+            if (cls.contains("RecyclerView") || cls.contains("ScrollView") || parent.getHeight() > maxRowHeight) break;
             if (parent.getWidth() >= minRowWidth && parent.getHeight() >= bubble.getHeight()) {
                 best = parent;
             }
@@ -198,7 +313,7 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
         return best;
     }
 
-    /** Computes a clamped vertical shift (positive = up) to center the held message between header and actions. */
+    /** Computes a safely clamped vertical shift (positive = up) to center the held message between header and actions. */
     private static int centerRise(FrameLayout chat, View message, View emojiRow, View actions, float density) {
         int[] chatAt = new int[2];
         int[] msgAt = new int[2];
@@ -206,25 +321,32 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
         chat.getLocationInWindow(chatAt);
         message.getLocationInWindow(msgAt);
         emojiRow.getLocationInWindow(emojiAt);
+
         int topBound = chatAt[1] + Math.round(80f * density);
-        int bottomBound = actions != null ? actions.getTop() + chatAt[1] - Math.round(12f * density)
-                : chatAt[1] + chat.getHeight() - Math.round(96f * density);
-        if (actions != null) {
+        int bottomBound = chatAt[1] + chat.getHeight() - Math.round(96f * density);
+        if (actions != null && actions.getHeight() > 0) {
             int[] actAt = new int[2];
             actions.getLocationInWindow(actAt);
-            bottomBound = actAt[1] - Math.round(12f * density);
+            int candidate = actAt[1] - Math.round(12f * density);
+            if (candidate > topBound + Math.round(120f * density)) {
+                bottomBound = Math.min(bottomBound, candidate);
+            }
         }
+        if (bottomBound <= topBound + message.getHeight() + Math.round(24f * density)) {
+            return 0;
+        }
+
         int targetCenter = (topBound + bottomBound) / 2;
         int msgCenter = msgAt[1] + message.getHeight() / 2;
         int desiredRise = msgCenter - targetCenter;
-        int maxUp = Math.max(0, emojiAt[1] - topBound);
+        int maxUp = Math.max(0, Math.min(emojiAt[1] - topBound, msgAt[1] - topBound));
         int maxDown = Math.max(0, bottomBound - (msgAt[1] + message.getHeight()));
         if (desiredRise > maxUp) desiredRise = maxUp;
         if (desiredRise < -maxDown) desiredRise = -maxDown;
         return desiredRise;
     }
 
-    /** Messenger's own animation of the row can put it back; it goes straight back up before that frame shows. */
+    /** Messenger's own animation of the row can put it back; keep it synced with Lift's glide. */
     private void raisedBy(int by) {
         raised = row;
         raisedTo = -by;
@@ -232,8 +354,11 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
 
     private void keepRaised() {
         View panel = raised;
-        if (panel == null || panel.getTranslationY() == raisedTo) return;
-        panel.setTranslationY(raisedTo);
+        if (panel == null) return;
+        float targetY = (!card && lift != null) ? lift.currentTranslationY() : raisedTo;
+        if (panel.getTranslationY() != targetY) {
+            panel.setTranslationY(targetY);
+        }
     }
 
     private void stop() {
@@ -283,6 +408,7 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
     static final class Lift extends View {
         final View message;
         final View bubble;
+        final View syncedEmojiRow;
         /** How far above the real message its copy is drawn, in pixels. */
         int rise;
         private final int[] at = new int[2];
@@ -291,10 +417,11 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
         private final Rect showing = new Rect();
         private final long startedAt = SystemClock.uptimeMillis();
 
-        Lift(Context context, View message, View bubble) {
+        Lift(Context context, View message, View bubble, View syncedEmojiRow) {
             super(context);
             this.message = message;
             this.bubble = bubble;
+            this.syncedEmojiRow = syncedEmojiRow;
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
@@ -303,19 +430,31 @@ final class InChatMenu implements ViewTreeObserver.OnPreDrawListener, View.OnAtt
             invalidate();
         }
 
+        float currentTranslationY() {
+            float part = Math.min(1f, Math.max(0f, (SystemClock.uptimeMillis() - startedAt) / (float) FADE_MS));
+            float inv = 1f - part;
+            float eased = 1f - inv * inv * inv;
+            return -rise * eased;
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             float part = Math.min(1f, Math.max(0f, (SystemClock.uptimeMillis() - startedAt) / (float) FADE_MS));
             float inv = 1f - part;
             float eased = 1f - inv * inv * inv;
             canvas.drawColor(Color.argb(Math.round(LIGHT_DIM * 255f * eased), 0, 0, 0));
-            if (message == null || !message.isAttachedToWindow() || message.getVisibility() != View.VISIBLE) {
+            if (syncedEmojiRow != null && rise != 0) {
+                float targetEmojiY = -rise * eased;
+                if (syncedEmojiRow.getTranslationY() != targetEmojiY) {
+                    syncedEmojiRow.setTranslationY(targetEmojiY);
+                }
+            }
+            if (message == null || !message.isAttachedToWindow() || message.getVisibility() != View.VISIBLE
+                    || message.getWidth() <= 0 || message.getHeight() <= 0) {
                 if (part < 1f) postInvalidateOnAnimation();
                 return;
             }
-            // A message running off the list stops where the list does, as it does in the chat.
-            if (!message.getLocalVisibleRect(showing)) {
-                if (part < 1f) postInvalidateOnAnimation();
-                return;
+            if (!message.getLocalVisibleRect(showing) || showing.isEmpty()) {
+                showing.set(0, 0, message.getWidth(), message.getHeight());
             }
             message.getLocationInWindow(at);
             getLocationInWindow(origin);
